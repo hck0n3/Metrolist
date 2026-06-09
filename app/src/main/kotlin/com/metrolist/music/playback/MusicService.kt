@@ -33,7 +33,6 @@ import android.os.Handler
 import android.os.Looper
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
-import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.getSystemService
 import androidx.core.net.toUri
@@ -587,15 +586,7 @@ class MusicService :
                     val trackingCallback =
                         MediaNotification.Provider.Callback { notification ->
                             latestMediaNotification = notification.notification
-                            Handler(Looper.getMainLooper()).post {
-                                runCatching {
-                                    NotificationManagerCompat
-                                        .from(this@MusicService)
-                                        .notify(notification.notificationId, notification.notification)
-                                }.onFailure { error ->
-                                    Timber.tag(TAG).w(error, "Failed to post async media notification update")
-                                }
-                            }
+                            onNotificationChangedCallback.onNotificationChanged(notification)
                         }
 
                     return defaultMediaNotificationProvider
@@ -614,9 +605,6 @@ class MusicService :
                     action: String,
                     extras: Bundle,
                 ): Boolean = defaultMediaNotificationProvider.handleCustomCommand(session, action, extras)
-
-                override fun getNotificationChannelInfo(): MediaNotification.Provider.NotificationChannelInfo =
-                    defaultMediaNotificationProvider.notificationChannelInfo
             },
         )
         player = createExoPlayer()
@@ -2419,10 +2407,6 @@ class MusicService :
             // Handle autoplay - check if there's a next item to play
             if (cachedAutoplay && player.hasNextMediaItem()) {
                 player.seekToNextMediaItem()
-                player.prepare()
-                if (castConnectionHandler?.isCasting?.value != true) {
-                    player.play()
-                }
             }
         }
 
@@ -3192,11 +3176,7 @@ class MusicService :
      * Handles final failure when all recovery attempts have been exhausted.
      */
     private fun handleFinalFailure() {
-        val autoSkipOnError = dataStore.get(AutoSkipNextOnErrorKey, false)
-        val autoplay = dataStore.get(AutoplayKey, true)
-        val canAdvance = player.hasNextMediaItem()
-
-        if (autoSkipOnError || (autoplay && canAdvance)) {
+        if (dataStore.get(AutoSkipNextOnErrorKey, false)) {
             Timber.tag(TAG).d("All recovery attempts exhausted, auto-skipping to next track")
             skipOnError()
         } else {
@@ -3754,15 +3734,6 @@ class MusicService :
             notification = latestMediaNotification ?: createFallbackForegroundNotification(),
             deniedMessage = "Foreground promotion denied during notification update; stopping service",
             failureMessage = "Failed to promote service during notification update; stopping service",
-            stopOnFailure = true,
-        )
-
-    private fun tryEnsureForegroundWithLatestNotification(): Boolean =
-        startForegroundSafely(
-            notification = latestMediaNotification ?: createFallbackForegroundNotification(),
-            deniedMessage = "Foreground promotion denied during notification update",
-            failureMessage = "Failed to promote service during notification update",
-            stopOnFailure = false,
         )
 
     private fun ensureForegroundChannelExists() {
@@ -3799,7 +3770,6 @@ class MusicService :
         notification: Notification,
         deniedMessage: String,
         failureMessage: String,
-        stopOnFailure: Boolean = true,
     ): Boolean =
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -3814,16 +3784,12 @@ class MusicService :
             true
         } catch (e: ForegroundServiceStartNotAllowedException) {
             Timber.tag(TAG).w(e, deniedMessage)
-            if (stopOnFailure) {
-                stopSelf()
-            }
+            stopSelf()
             false
         } catch (e: Exception) {
             Timber.tag(TAG).e(e, failureMessage)
             reportException(e)
-            if (stopOnFailure) {
-                stopSelf()
-            }
+            stopSelf()
             false
         }
 
@@ -3926,16 +3892,15 @@ class MusicService :
         startInForegroundRequired: Boolean,
     ) {
         try {
-            // Pass startInForegroundRequired through unchanged so Media3 manages the
-            // foreground service lifecycle itself. Overriding it to `false` and promoting
-            // manually causes Media3 to demote the service on every notification update
-            // (track change, metadata refresh, etc.); the subsequent manual re-promotion is
-            // denied while backgrounded on Android 12+ (mAllowStartForeground=false), which
-            // ends background playback mid-song after autoplay transitions.
-            // Media3 1.10.0 catches ForegroundServiceStartNotAllowedException internally in
-            // onUpdateNotificationInternal, so the 1.7.x crash-workaround is no longer
-            // needed; the try/catch below is kept as belt-and-suspenders defense.
-            super.onUpdateNotification(session, startInForegroundRequired)
+            // Media3 1.7.x promotes with ContextCompat.startForegroundService() from an async
+            // callback, which can throw ForegroundServiceStartNotAllowedException on newer
+            // Android versions outside MediaSessionService's internal try/catch path.
+            // Always request a background-safe notification update and promote manually with
+            // startForeground() so we can fail gracefully instead of crashing the process.
+            super.onUpdateNotification(session, false)
+            if (startInForegroundRequired) {
+                ensureForegroundWithLatestNotificationOrStop()
+            }
         } catch (e: ForegroundServiceStartNotAllowedException) {
             handleForegroundServiceStartNotAllowed(e)
         } catch (e: IllegalStateException) {
@@ -3952,13 +3917,6 @@ class MusicService :
         flags: Int,
         startId: Int,
     ): Int {
-        val requiresForegroundPromotion =
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                (intent?.action == null || intent.action == ACTION_ALARM_TRIGGER)
-        if (requiresForegroundPromotion && !ensureForegroundWithLatestNotificationOrStop()) {
-            return START_NOT_STICKY
-        }
-
         when (intent?.action) {
             ACTION_ALARM_TRIGGER -> {
                 handleAlarmTrigger(intent)
@@ -4199,21 +4157,6 @@ class MusicService :
         } else {
             Timber.tag(TAG).w("Foreground service start denied by MediaSessionService listener")
         }
-
-        if (tryEnsureForegroundWithLatestNotification()) {
-            return
-        }
-
-        if (!::player.isInitialized) {
-            stopSelf()
-            return
-        }
-
-        if (player.isPlaying) {
-            Timber.tag(TAG).w("Keeping playback alive after denied foreground restart request")
-            return
-        }
-
         runCatching {
             pauseAllPlayersAndStopSelf()
         }.onFailure {
