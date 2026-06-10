@@ -39,8 +39,20 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
+      - name: Generate debug keystore
+        run: |
+          keytool -genkeypair -v -keystore "$HOME/debug.keystore" \
+            -storepass android -keypass android -alias androiddebugkey \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
       - name: Build FOSS Debug APK
         run: ./gradlew --console=plain assembleFossDebug --warning-mode summary -x lint
+        env:
+          METROLIST_DEBUG_KEYSTORE_PATH: /home/runner/debug.keystore
+          METROLIST_DEBUG_KEYSTORE_PASSWORD: android
+          METROLIST_DEBUG_KEY_ALIAS: androiddebugkey
+          METROLIST_DEBUG_KEY_PASSWORD: android
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v6
